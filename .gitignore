@@ -42,3 +42,6 @@ htmlcov/
 .vscode/
 .idea/
 *.log
+
+# Pre-existing static HTML files
+*.html
