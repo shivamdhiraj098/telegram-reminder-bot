@@ -21,7 +21,7 @@ dp: Optional[Dispatcher] = None
 def get_bot() -> Bot:
     global bot
     if bot is None:
-        token = settings.TELEGRAM_BOT_TOKEN or "123456789:AABBCcDdEeFfGgHhIiJjKkLlMmNnOoPpQq"
+        token = settings.TELEGRAM_BOT_TOKEN or "000000000:TEST_MOCK_FALLBACK_TOKEN_NOT_REAL"
         bot = Bot(token=token)
     return bot
 

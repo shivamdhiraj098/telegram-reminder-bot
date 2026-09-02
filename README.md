@@ -96,8 +96,8 @@ munjiya/
      ```
 2. Open `.env` in any text editor and fill in your values:
    ```ini
-   TELEGRAM_BOT_TOKEN=7123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ
-   ALLOWED_TELEGRAM_USER_ID=123456789
+   TELEGRAM_BOT_TOKEN=your_bot_token_here
+   ALLOWED_TELEGRAM_USER_ID=your_numeric_user_id_here
    TIMEZONE=Asia/Kolkata
    DATABASE_URL=sqlite+aiosqlite:///reminders.db
    REMINDER_LEAD_TIME_MINUTES=15
