@@ -16,7 +16,7 @@ from bot.database import (
     mark_task_done,
     update_task_schedule,
 )
-from bot.parser import parse_natural_language_intent
+from bot.parser import parse_natural_language_intent, parse_natural_language_intent_async
 from bot.reminder_engine import format_time_display
 
 logger = logging.getLogger(__name__)
@@ -280,7 +280,7 @@ async def handle_text_message(message: Message) -> None:
     user_id = message.from_user.id
     raw_text = message.text.strip()
 
-    parsed = parse_natural_language_intent(raw_text)
+    parsed = await parse_natural_language_intent_async(raw_text)
 
     # 1. Help Intent
     if parsed.intent == "help":

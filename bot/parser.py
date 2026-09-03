@@ -346,7 +346,7 @@ def _parse_single_task(trimmed: str) -> ParsedTaskIntent:
 
 
 def parse_natural_language_intent(text: str) -> ParsedTaskIntent:
-    """Main entry point: supports both batch multi-line messages and single commands."""
+    """Main deterministic entry point: supports both batch multi-line messages and single commands."""
     trimmed = text.strip()
     if not trimmed:
         return ParsedTaskIntent(
@@ -361,3 +361,189 @@ def parse_natural_language_intent(text: str) -> ParsedTaskIntent:
         return batch_res
 
     return _parse_single_task(trimmed)
+
+
+def parse_with_gemini_sync(
+    text: str,
+    now: datetime,
+    tz_name: str,
+    api_key: str,
+    model_name: str = "gemini-2.5-flash",
+) -> Optional[ParsedTaskIntent]:
+    """Synchronous worker that calls Google Gemini Flash to extract structured reminder data."""
+    if not api_key:
+        return None
+
+    try:
+        import json
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key)
+        current_str = now.strftime("%Y-%m-%d %H:%M:%S")
+        prompt = (
+            f"You are a helpful, precise reminder extractor assistant.\n"
+            f"Current datetime: {current_str} ({tz_name})\n"
+            f"Current day of week: {now.strftime('%A')}\n\n"
+            f"Analyze the following user message: \"{text}\"\n\n"
+            f"Extract scheduled tasks and user intent. Return a JSON object with this EXACT structure:\n"
+            f"{{\n"
+            f'  "intent": "create" | "batch_create" | "list" | "cancel" | "reschedule" | "help" | "unknown",\n'
+            f'  "tasks": [\n'
+            f'    {{\n'
+            f'      "title": "Clean task title (capitalized, remove time words)",\n'
+            f'      "target_iso": "YYYY-MM-DDTHH:MM:SS" (in {tz_name})\n'
+            f'    }}\n'
+            f'  ],\n'
+            f'  "cancel_task_id": null,\n'
+            f'  "cancel_task_title": null,\n'
+            f'  "reschedule_new_time_iso": null\n'
+            f"}}\n\n"
+            f"Rules:\n"
+            f"- If the message has multiple tasks (e.g., 'remind me at 4 PM to call Rahul and at 6 PM to buy milk'), set intent to 'batch_create' and put all items into 'tasks'.\n"
+            f"- For relative times ('in 2 hours', 'in 45 mins'), compute the exact future time from {current_str}.\n"
+            f"- For words like 'tomorrow', 'tonight', 'Friday', calculate the correct target date relative to {current_str}.\n"
+            f"- Return pure valid JSON only."
+        )
+
+        response = client.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+        )
+
+        raw_json = response.text.strip()
+        data = json.loads(raw_json)
+        intent = data.get("intent", "unknown")
+        tasks_data = data.get("tasks", [])
+        tz = settings.get_tz()
+
+        if intent == "create" or (intent == "batch_create" and len(tasks_data) == 1):
+            if tasks_data:
+                t = tasks_data[0]
+                title = t.get("title", "Untitled Reminder")
+                iso_str = t.get("target_iso")
+                if iso_str:
+                    target_dt = datetime.fromisoformat(iso_str)
+                    if target_dt.tzinfo is None:
+                        target_dt = target_dt.replace(tzinfo=tz)
+                    return ParsedTaskIntent(
+                        intent="create",
+                        task_title=title,
+                        target_datetime=target_dt,
+                        raw_text=text,
+                    )
+        elif intent == "batch_create" and len(tasks_data) >= 2:
+            batch_list = []
+            for t in tasks_data:
+                title = t.get("title", "Untitled Reminder")
+                iso_str = t.get("target_iso")
+                if iso_str:
+                    target_dt = datetime.fromisoformat(iso_str)
+                    if target_dt.tzinfo is None:
+                        target_dt = target_dt.replace(tzinfo=tz)
+                    batch_list.append(
+                        ParsedTaskIntent(
+                            intent="create",
+                            task_title=title,
+                            target_datetime=target_dt,
+                            raw_text=title,
+                        )
+                    )
+            if batch_list:
+                return ParsedTaskIntent(
+                    intent="batch_create",
+                    batch_tasks=batch_list,
+                    raw_text=text,
+                )
+        elif intent == "list":
+            return ParsedTaskIntent(intent="list", raw_text=text)
+        elif intent == "cancel":
+            return ParsedTaskIntent(
+                intent="cancel",
+                task_id=data.get("cancel_task_id"),
+                task_title=data.get("cancel_task_title"),
+                raw_text=text,
+            )
+        elif intent == "reschedule":
+            resched_iso = data.get("reschedule_new_time_iso")
+            resched_dt = None
+            if resched_iso:
+                resched_dt = datetime.fromisoformat(resched_iso)
+                if resched_dt.tzinfo is None:
+                    resched_dt = resched_dt.replace(tzinfo=tz)
+            return ParsedTaskIntent(
+                intent="reschedule",
+                reschedule_new_time=resched_dt,
+                raw_text=text,
+            )
+        elif intent == "help":
+            return ParsedTaskIntent(intent="help", raw_text=text)
+
+        return None
+    except Exception as e:
+        logger.warning(f"Gemini API parse failed or returned invalid response: {e}")
+        return None
+
+
+async def parse_with_gemini(text: str) -> Optional[ParsedTaskIntent]:
+    """Asynchronously call Gemini in a background worker thread."""
+    if not settings.GEMINI_API_KEY:
+        return None
+
+    import asyncio
+
+    tz = settings.get_tz()
+    now = _get_now(tz)
+    try:
+        return await asyncio.to_thread(
+            parse_with_gemini_sync,
+            text=text,
+            now=now,
+            tz_name=settings.TIMEZONE,
+            api_key=settings.GEMINI_API_KEY,
+            model_name=settings.GEMINI_MODEL,
+        )
+    except Exception as e:
+        logger.warning(f"Error in async Gemini thread call: {e}")
+        return None
+
+
+async def parse_natural_language_intent_async(text: str) -> ParsedTaskIntent:
+    """Multi-tier hybrid parser:
+
+    Tier 1: Fast deterministic regex / dateparser (instant, 0 latency, 0 cost).
+    Tier 2: Google Gemini Flash fallback for freeform phrasing and single-line multi-tasks.
+    """
+    trimmed = text.strip()
+    if not trimmed:
+        return ParsedTaskIntent(
+            intent="help",
+            raw_text=text,
+            error_message="Please provide a message or reminder request.",
+        )
+
+    # Check if single line has multiple tasks (e.g. 'and' with multiple times)
+    if settings.GEMINI_API_KEY and "\n" not in trimmed:
+        time_matches = re.findall(r"\b(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b", trimmed, re.IGNORECASE)
+        if len(time_matches) >= 2 and re.search(r"\b(and|then|also)\b", trimmed, re.IGNORECASE):
+            gemini_res = await parse_with_gemini(trimmed)
+            if gemini_res and gemini_res.intent != "unknown":
+                return gemini_res
+
+    # Tier 1: Deterministic parser
+    det_result = parse_natural_language_intent(trimmed)
+    if det_result.intent != "unknown":
+        return det_result
+
+    # Tier 2: Gemini intelligent fallback if deterministic parsing failed
+    if settings.GEMINI_API_KEY:
+        gemini_res = await parse_with_gemini(trimmed)
+        if gemini_res and gemini_res.intent != "unknown":
+            return gemini_res
+
+    return det_result
+

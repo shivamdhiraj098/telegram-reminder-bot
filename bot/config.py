@@ -42,6 +42,7 @@ class Settings(BaseSettings):
 
     # Optional AI Parsing Key (Google Gemini Flash free tier)
     GEMINI_API_KEY: Optional[str] = Field(default=None, description="Optional Google Gemini API key for advanced NLP")
+    GEMINI_MODEL: str = Field(default="gemini-2.5-flash", description="Gemini model name for structured NLP")
 
     # Test / Debug Mode
     TEST_MODE: bool = Field(default=False, description="Fast test mode (1 min lead, 10s repeat)")
