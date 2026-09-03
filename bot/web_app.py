@@ -14,9 +14,11 @@ from bot.telegram_handlers import router
 
 logger = logging.getLogger(__name__)
 
-# Global bot and dispatcher instances
+# Global bot, dispatcher, and cron tracking instances
 bot: Optional[Bot] = None
 dp: Optional[Dispatcher] = None
+last_cron_tick_at: Optional[datetime] = None
+total_cron_ticks: int = 0
 
 
 def get_bot() -> Bot:
@@ -156,6 +158,15 @@ async def debug_endpoint():
             "status": db_status,
             "error": db_error,
         },
+        "cron": {
+            "total_ticks_received": total_cron_ticks,
+            "last_tick_at_utc": last_cron_tick_at.isoformat() if last_cron_tick_at else None,
+            "cron_secret_enforced": bool(settings.CRON_SECRET),
+        },
+        "gemini": {
+            "api_key_configured": bool(settings.GEMINI_API_KEY),
+            "model": settings.GEMINI_MODEL,
+        },
         "telegram_webhook_live_status": telegram_info,
     }
 
@@ -236,6 +247,10 @@ async def cron_tick(secret: Optional[str] = Query(None)):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid cron secret",
         )
+
+    global last_cron_tick_at, total_cron_ticks
+    last_cron_tick_at = datetime.now(timezone.utc)
+    total_cron_ticks += 1
 
     current_bot = get_bot()
     try:
