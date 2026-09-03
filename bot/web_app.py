@@ -5,9 +5,10 @@ from typing import Optional
 from aiogram import Bot, Dispatcher
 from aiogram.types import Update
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, status
+from sqlalchemy import text
 
 from bot.config import settings
-from bot.database import engine, init_db
+from bot.database import engine, init_db, async_session_factory
 from bot.reminder_engine import check_and_send_due_reminders
 from bot.telegram_handlers import router
 
@@ -34,24 +35,40 @@ def get_dispatcher() -> Dispatcher:
     return dp
 
 
+def get_normalized_webhook_path() -> Optional[str]:
+    """Ensure webhook URL is clean and ends with /webhook."""
+    if not settings.WEBHOOK_URL:
+        return None
+    clean = settings.WEBHOOK_URL.strip().rstrip("/")
+    return clean if clean.endswith("/webhook") else f"{clean}/webhook"
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application startup and shutdown management."""
     logger.info("Initializing application resources...")
-    await init_db()
+    try:
+        await init_db()
+        logger.info("Database schema initialized successfully.")
+    except Exception as e:
+        logger.error(f"Database initialization warning (will retry on demand): {e}", exc_info=True)
 
     current_bot = get_bot()
     _ = get_dispatcher()
 
-    # Set webhook if configured
-    if settings.WEBHOOK_URL:
-        webhook_path = f"{settings.WEBHOOK_URL.rstrip('/')}/webhook"
-        logger.info(f"Setting Telegram webhook to: {webhook_path}")
-        await current_bot.set_webhook(
-            url=webhook_path,
-            secret_token=settings.WEBHOOK_SECRET or None,
-            drop_pending_updates=True,
-        )
+    # Automatically set Telegram webhook if WEBHOOK_URL is configured
+    webhook_path = get_normalized_webhook_path()
+    if webhook_path and settings.TELEGRAM_BOT_TOKEN:
+        try:
+            logger.info(f"Setting Telegram webhook to: {webhook_path}")
+            await current_bot.set_webhook(
+                url=webhook_path,
+                secret_token=settings.WEBHOOK_SECRET or None,
+                drop_pending_updates=False,
+            )
+            logger.info("Telegram webhook registered successfully.")
+        except Exception as e:
+            logger.error(f"Failed to register Telegram webhook on startup: {e}", exc_info=True)
 
     yield
 
@@ -74,15 +91,110 @@ app = FastAPI(
 async def health_check():
     """Health check endpoint to verify uptime and configuration."""
     tz = settings.get_tz()
+    webhook_path = get_normalized_webhook_path()
     return {
         "status": "healthy",
         "service": "Personal Telegram Reminder Assistant",
         "timezone": settings.TIMEZONE,
         "current_time": datetime.now(tz).strftime("%Y-%m-%d %I:%M:%S %p %Z"),
-        "test_mode": settings.TEST_MODE,
-        "lead_time_mins": settings.effective_lead_time_minutes,
-        "repeat_interval_secs": settings.effective_repeat_interval_seconds,
+        "webhook_configured": bool(webhook_path),
+        "bot_token_configured": bool(settings.TELEGRAM_BOT_TOKEN),
+        "allowed_user_id_configured": bool(settings.ALLOWED_TELEGRAM_USER_ID),
     }
+
+
+@app.get("/debug")
+async def debug_endpoint():
+    """Diagnostic endpoint to inspect database connection and Telegram webhook status."""
+    current_bot = get_bot()
+
+    # 1. Test Database connection
+    db_status = "unknown"
+    db_error = None
+    try:
+        async with async_session_factory() as session:
+            res = await session.execute(text("SELECT 1"))
+            val = res.scalar()
+            db_status = "connected (healthy)" if val == 1 else "unexpected response"
+    except Exception as e:
+        db_status = "connection failed"
+        db_error = str(e)
+
+    # 2. Check Telegram Webhook Info directly from Telegram
+    telegram_info = {}
+    if settings.TELEGRAM_BOT_TOKEN:
+        try:
+            info = await current_bot.get_webhook_info()
+            telegram_info = {
+                "registered_url": info.url,
+                "has_custom_certificate": info.has_custom_certificate,
+                "pending_update_count": info.pending_update_count,
+                "last_error_date": (
+                    datetime.fromtimestamp(info.last_error_date, tz=timezone.utc).isoformat()
+                    if info.last_error_date
+                    else None
+                ),
+                "last_error_message": info.last_error_message,
+                "max_connections": info.max_connections,
+                "ip_address": info.ip_address,
+            }
+        except Exception as e:
+            telegram_info = {"error": f"Failed to query Telegram getWebhookInfo: {e}"}
+    else:
+        telegram_info = {"error": "TELEGRAM_BOT_TOKEN is not configured"}
+
+    return {
+        "service_status": "online",
+        "environment": {
+            "timezone": settings.TIMEZONE,
+            "webhook_url_env": settings.WEBHOOK_URL,
+            "normalized_webhook_path": get_normalized_webhook_path(),
+            "allowed_user_id": settings.ALLOWED_TELEGRAM_USER_ID,
+            "bot_token_present": bool(settings.TELEGRAM_BOT_TOKEN),
+        },
+        "database": {
+            "status": db_status,
+            "error": db_error,
+        },
+        "telegram_webhook_live_status": telegram_info,
+    }
+
+
+@app.get("/register-webhook")
+async def register_webhook_endpoint():
+    """Manual 1-click endpoint to register or refresh the webhook with Telegram."""
+    webhook_path = get_normalized_webhook_path()
+    if not webhook_path:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="WEBHOOK_URL is not set in environment variables.",
+        )
+    if not settings.TELEGRAM_BOT_TOKEN:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="TELEGRAM_BOT_TOKEN is not set in environment variables.",
+        )
+
+    current_bot = get_bot()
+    try:
+        await current_bot.set_webhook(
+            url=webhook_path,
+            secret_token=settings.WEBHOOK_SECRET or None,
+            drop_pending_updates=False,
+        )
+        info = await current_bot.get_webhook_info()
+        return {
+            "status": "success",
+            "message": "Webhook successfully registered with Telegram!",
+            "registered_url": info.url,
+            "pending_updates": info.pending_update_count,
+        }
+    except Exception as e:
+        logger.error(f"Failed to set webhook: {e}", exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Telegram API error while setting webhook: {e}",
+        )
 
 
 @app.post("/webhook")
@@ -100,6 +212,7 @@ async def telegram_webhook(
 
     try:
         data = await request.json()
+        logger.info(f"Incoming Telegram webhook update ID: {data.get('update_id')}")
         current_bot = get_bot()
         current_dp = get_dispatcher()
         update = Update.model_validate(data, context={"bot": current_bot})
