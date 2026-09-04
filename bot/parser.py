@@ -2,10 +2,9 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 import dateparser
-from dateparser.search import search_dates
 from bot.config import settings
 
 logger = logging.getLogger(__name__)
@@ -27,10 +26,22 @@ class ParsedTaskIntent:
     time_filter_str: Optional[str] = None
 
 
-TIME_PATTERN_IN = re.compile(
-    r"\bin\s+(\d+)\s*(mins?|minutes?|hours?|hrs?|days?|secs?|seconds?)\b",
-    re.IGNORECASE,
-)
+MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
 
 def _get_now(tz: Optional[ZoneInfo] = None) -> datetime:
@@ -40,23 +51,223 @@ def _get_now(tz: Optional[ZoneInfo] = None) -> datetime:
     return datetime.now(tz)
 
 
-def parse_relative_time(text: str, now: datetime) -> Optional[Tuple[datetime, str]]:
-    """Check for 'in X minutes/hours/seconds' expressions and return (datetime, matched_substr)."""
-    match = TIME_PATTERN_IN.search(text)
-    if match:
-        amount = int(match.group(1))
-        unit = match.group(2).lower()
+def parse_deterministic_datetime(
+    text: str,
+    now: datetime,
+    tz: ZoneInfo,
+) -> Optional[Tuple[datetime, List[str]]]:
+    """Deterministically extracts target datetime from text with strict timezone awareness.
+
+    Never produces random dates, dummy fallbacks, or midnight shifts.
+    Returns (target_datetime, matched_substrings) or None if no valid time expression is found.
+    """
+    raw = text.strip()
+    matched_subs: List[str] = []
+
+    # 1. Relative time expressions:
+    # "in 2 hours", "in 45 mins", "in 1.5 hours", "in an hour", "in half an hour"
+    half_hour_match = re.search(r"\bin\s+half\s+an?\s+hour\b", raw, re.IGNORECASE)
+    if half_hour_match:
+        target = now + timedelta(minutes=30)
+        return target, [half_hour_match.group(0)]
+
+    single_unit_match = re.search(r"\bin\s+(?:an?|one)\s+(hour|hr|minute|min)\b", raw, re.IGNORECASE)
+    if single_unit_match:
+        unit = single_unit_match.group(1).lower()
+        target = now + timedelta(hours=1) if "hour" in unit or "hr" in unit else now + timedelta(minutes=1)
+        return target, [single_unit_match.group(0)]
+
+    rel_match = re.search(
+        r"\bin\s+(\d+(?:\.\d+)?)\s*(mins?|minutes?|hours?|hrs?|days?|secs?|seconds?)\b",
+        raw,
+        re.IGNORECASE,
+    )
+    if rel_match:
+        val = float(rel_match.group(1))
+        unit = rel_match.group(2).lower()
         if "sec" in unit:
-            target = now + timedelta(seconds=amount)
+            target = now + timedelta(seconds=val)
         elif "min" in unit:
-            target = now + timedelta(minutes=amount)
+            target = now + timedelta(minutes=val)
         elif "hour" in unit or "hr" in unit:
-            target = now + timedelta(hours=amount)
+            target = now + timedelta(hours=val)
         elif "day" in unit:
-            target = now + timedelta(days=amount)
+            target = now + timedelta(days=val)
         else:
             return None
-        return target, match.group(0)
+        return target, [rel_match.group(0)]
+
+    # 2. Date Component Extraction
+    target_date: Optional[date] = None
+    date_span: Optional[Tuple[int, int]] = None
+    is_tonight = False
+    is_morning = False
+    is_afternoon = False
+    is_evening = False
+
+    # A) Absolute Date: Month Day or Day Month (e.g. "September 10", "10th September", "on Sep 10")
+    month_names_pattern = "|".join(sorted(MONTH_MAP.keys(), key=len, reverse=True))
+    date_abs_match = re.search(
+        rf"\b(?:on\s+)?({month_names_pattern})\s+(\d{{1,2}})(?:st|nd|rd|th)?\b|\b(?:on\s+)?(\d{{1,2}})(?:st|nd|rd|th)?\s+({month_names_pattern})\b",
+        raw,
+        re.IGNORECASE,
+    )
+    if date_abs_match:
+        m_str = date_abs_match.group(1) or date_abs_match.group(4)
+        d_str = date_abs_match.group(2) or date_abs_match.group(3)
+        month = MONTH_MAP[m_str.lower()]
+        day = int(d_str)
+        year = now.year
+        try:
+            target_date = date(year, month, day)
+            if target_date < now.date():
+                target_date = date(year + 1, month, day)
+        except ValueError:
+            target_date = None
+        if target_date:
+            date_span = (date_abs_match.start(), date_abs_match.end())
+            matched_subs.append(date_abs_match.group(0))
+
+    # B) Relative Day: "today", "tomorrow", "tonight", "this evening"
+    if not target_date:
+        tonight_match = re.search(r"\b(tonight|this evening)\b", raw, re.IGNORECASE)
+        tomorrow_match = re.search(r"\btomorrow\b", raw, re.IGNORECASE)
+        today_match = re.search(r"\btoday\b", raw, re.IGNORECASE)
+        if tonight_match:
+            date_span = (tonight_match.start(), tonight_match.end())
+            matched_subs.append(tonight_match.group(0))
+            target_date = now.date()
+            is_tonight = True
+        elif tomorrow_match:
+            date_span = (tomorrow_match.start(), tomorrow_match.end())
+            matched_subs.append(tomorrow_match.group(0))
+            target_date = now.date() + timedelta(days=1)
+        elif today_match:
+            date_span = (today_match.start(), today_match.end())
+            matched_subs.append(today_match.group(0))
+            target_date = now.date()
+        else:
+            # C) Weekdays: "on Friday", "next Monday", "Friday"
+            weekdays_pattern = "|".join(WEEKDAYS)
+            wd_match = re.search(rf"\b(?:on\s+|next\s+)?({weekdays_pattern})\b", raw, re.IGNORECASE)
+            if wd_match:
+                wd_str = wd_match.group(1).lower()
+                date_span = (wd_match.start(), wd_match.end())
+                matched_subs.append(wd_match.group(0))
+                target_wd = WEEKDAYS.index(wd_str)
+                current_wd = now.weekday()
+                days_ahead = (target_wd - current_wd) % 7
+                if days_ahead == 0:
+                    days_ahead = 7
+                target_date = now.date() + timedelta(days=days_ahead)
+
+    # Context modifiers
+    morn_match = re.search(r"\b(morning|in the morning)\b", raw, re.IGNORECASE)
+    if morn_match:
+        is_morning = True
+        matched_subs.append(morn_match.group(0))
+    eve_match = re.search(r"\b(evening|in the evening)\b", raw, re.IGNORECASE)
+    if eve_match:
+        is_evening = True
+        matched_subs.append(eve_match.group(0))
+    aft_match = re.search(r"\b(afternoon|in the afternoon)\b", raw, re.IGNORECASE)
+    if aft_match:
+        is_afternoon = True
+        matched_subs.append(aft_match.group(0))
+
+    # 3. Time Component Extraction
+    # Matches: "4 PM", "4:30 PM", "4:30pm", "4pm", "at 4 PM", "at 4:30", "16:00"
+    time_regex = re.compile(
+        r"\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b",
+        re.IGNORECASE,
+    )
+    time_candidates = list(time_regex.finditer(raw))
+    valid_time_match = None
+
+    def _time_priority(m: re.Match) -> int:
+        if m.group(3):  # has am/pm
+            return 3
+        if m.group(2):  # has colon
+            return 2
+        if m.group(0).lower().startswith("at "):
+            return 1
+        return 0
+
+    sorted_candidates = sorted(time_candidates, key=_time_priority, reverse=True)
+
+    for tm in sorted_candidates:
+        # Check if candidate overlaps with date span (e.g. day of month "10")
+        if date_span:
+            if not (tm.end() <= date_span[0] or tm.start() >= date_span[1]):
+                continue
+        has_ampm = bool(tm.group(3))
+        has_colon = bool(tm.group(2))
+        has_at = tm.group(0).lower().startswith("at ")
+        h = int(tm.group(1))
+        # Valid if it has am/pm, colon, "at ", or is accompanied by an explicit date and 1 <= h <= 12
+        if has_ampm or has_colon or has_at or (target_date and 1 <= h <= 12):
+            valid_time_match = tm
+            break
+
+    if not valid_time_match:
+        return None
+
+    matched_subs.append(valid_time_match.group(0))
+    h = int(valid_time_match.group(1))
+    m = int(valid_time_match.group(2) or 0)
+    ampm = valid_time_match.group(3).lower() if valid_time_match.group(3) else None
+
+    if ampm == "pm" and h < 12:
+        h += 12
+    elif ampm == "am" and h == 12:
+        h = 0
+    elif not ampm:
+        if is_tonight or is_evening:
+            if h < 12:
+                h += 12
+        elif is_afternoon:
+            if h < 12:
+                h += 12
+        elif is_morning:
+            if h == 12:
+                h = 0
+        else:
+            # Hours 1 to 6 without am/pm are usually PM (afternoon/evening)
+            if 1 <= h <= 6:
+                h += 12
+            elif (target_date == now.date() or target_date is None) and h < 12:
+                if (h + 12) > now.hour and h <= now.hour:
+                    h += 12
+
+    target_hour = h
+    target_min = m
+
+    if not target_date:
+        # Defaults to today if time is in future, or tomorrow if time has already passed today
+        candidate_dt = datetime(now.year, now.month, now.day, target_hour, target_min, 0, tzinfo=tz)
+        if candidate_dt <= now:
+            target_date = now.date() + timedelta(days=1)
+        else:
+            target_date = now.date()
+
+    final_dt = datetime(
+        target_date.year,
+        target_date.month,
+        target_date.day,
+        target_hour,
+        target_min,
+        0,
+        tzinfo=tz,
+    )
+    return final_dt, matched_subs
+
+
+def parse_relative_time(text: str, now: datetime) -> Optional[Tuple[datetime, str]]:
+    """Legacy helper maintained for backward compatibility."""
+    tz = now.tzinfo if isinstance(now.tzinfo, ZoneInfo) else settings.get_tz()
+    res = parse_deterministic_datetime(text, now, tz)
+    if res and re.search(r"\bin\s+", text, re.IGNORECASE):
+        return res[0], res[1][0]
     return None
 
 
@@ -68,19 +279,19 @@ def clean_task_title(raw_text: str, matched_time_substrings: list[str]) -> str:
     for sub in matched_time_substrings:
         clean = re.sub(re.escape(sub), "", clean, flags=re.IGNORECASE)
 
-    # Remove leading common prefixes
+    # Remove leading common reminder prefixes
     prefixes = [
-        r"^(?:please\s+)?remind\s+me\s+(?:to\s+|that\s+|about\s+)?",
-        r"^(?:please\s+)?set\s+a\s+reminder\s+(?:to\s+|for\s+)?",
-        r"^(?:please\s+)?create\s+a\s+reminder\s+(?:to\s+|for\s+)?",
+        r"^(?:please\s+)?remind\s+me\s+(?:on\s+|at\s+|to\s+|that\s+|about\s+)*",
+        r"^(?:please\s+)?set\s+a\s+reminder\s+(?:on\s+|at\s+|to\s+|for\s+)*",
+        r"^(?:please\s+)?create\s+a\s+reminder\s+(?:on\s+|at\s+|to\s+|for\s+)*",
         r"^(?:please\s+)?add\s+(?:a\s+)?task\s+(?:to\s+)?",
-        r"^reminder\s+(?:to\s+|for\s+)?",
+        r"^reminder\s+(?:on\s+|at\s+|to\s+|for\s+)*",
         r"^to\s+",
     ]
     for p in prefixes:
         clean = re.sub(p, "", clean.strip(), flags=re.IGNORECASE)
 
-    # Remove trailing/leading fluff
+    # Remove trailing/leading grammatical fluff
     clean = re.sub(r"^(?:at|on|for|to)\s+", "", clean.strip(), flags=re.IGNORECASE)
     clean = re.sub(r"\s+(?:at|on|for|to)$", "", clean.strip(), flags=re.IGNORECASE)
     clean = re.sub(r"\s+", " ", clean).strip()
@@ -92,6 +303,11 @@ def clean_task_title(raw_text: str, matched_time_substrings: list[str]) -> str:
 
 def parse_date_time_string(time_str: str, tz: ZoneInfo, now: datetime) -> Optional[datetime]:
     """Parse natural date/time string with timezone awareness."""
+    res = parse_deterministic_datetime(time_str, now, tz)
+    if res:
+        return res[0]
+
+    # Secondary fallback to dateparser for complex/obscure formats
     date_settings = {
         "TIMEZONE": settings.TIMEZONE,
         "TO_TIMEZONE": settings.TIMEZONE,
@@ -99,31 +315,19 @@ def parse_date_time_string(time_str: str, tz: ZoneInfo, now: datetime) -> Option
         "PREFER_DATES_FROM": "future",
         "RELATIVE_BASE": now,
     }
-
-    normalized_str = time_str.strip()
-
-    # Handle "at 8 tonight" or "tonight at 8" or "8 tonight"
-    if "tonight" in normalized_str.lower():
-        # Look for hour number
-        match_hour = re.search(r"\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b", normalized_str, re.IGNORECASE)
-        if match_hour:
-            h = int(match_hour.group(1))
-            m = int(match_hour.group(2) or 0)
-            ampm = match_hour.group(3)
-            if not ampm and h < 12:
-                h += 12
-            elif ampm and ampm.lower() == "pm" and h < 12:
-                h += 12
-            # Target is today at h:m
-            dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+    try:
+        dt = dateparser.parse(time_str.strip(), settings=date_settings)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=tz)
+            else:
+                dt = dt.astimezone(tz)
+            if dt < now and (now - dt).total_seconds() > 60:
+                if "today" not in time_str.lower() and "yesterday" not in time_str.lower():
+                    dt = dt + timedelta(days=1)
             return dt
-
-    dt = dateparser.parse(normalized_str, settings=date_settings)
-    if dt is not None:
-        if dt < now and (now - dt).total_seconds() > 60:
-            if "today" not in time_str.lower() and "yesterday" not in time_str.lower():
-                dt = dt + timedelta(days=1)
-        return dt
+    except Exception:
+        pass
     return None
 
 
@@ -143,11 +347,10 @@ def parse_batch_lines(text: str) -> Optional[ParsedTaskIntent]:
 
     batch_tasks: List[ParsedTaskIntent] = []
     for line in task_lines:
-        clean_line = re.sub(r"^(?:\d+[\.\)]|\-|\*)\s*", "", line).strip()
-        full_line = f"{global_day_prefix}{clean_line}".strip()
-        parsed_item = _parse_single_task(full_line)
-        if parsed_item.intent == "create" and parsed_item.target_datetime and parsed_item.task_title:
-            batch_tasks.append(parsed_item)
+        line_to_parse = f"{global_day_prefix}{line}".strip()
+        parsed = _parse_single_task(line_to_parse)
+        if parsed.intent == "create" and parsed.target_datetime and parsed.task_title:
+            batch_tasks.append(parsed)
 
     if len(batch_tasks) >= 2:
         return ParsedTaskIntent(
@@ -155,16 +358,18 @@ def parse_batch_lines(text: str) -> Optional[ParsedTaskIntent]:
             batch_tasks=batch_tasks,
             raw_text=text,
         )
+
     return None
 
 
-def _parse_single_task(trimmed: str) -> ParsedTaskIntent:
-    """Internal helper to parse a single line or command into a task intent."""
+def _parse_single_task(text: str) -> ParsedTaskIntent:
+    """Core deterministic parser for a single line message."""
+    trimmed = text.strip()
     tz = settings.get_tz()
     now = _get_now(tz)
 
-    # 1. Check for Help / Info intent
-    if trimmed.lower() in ["/start", "/help", "help", "what can you do?", "how to use"]:
+    # 1. Check for Help intent
+    if re.match(r"^(/help|help|what can you do|how to use|commands)$", trimmed, re.IGNORECASE):
         return ParsedTaskIntent(intent="help", raw_text=trimmed)
 
     # 2. Check for List / Show tasks intent
@@ -234,101 +439,17 @@ def _parse_single_task(trimmed: str) -> ParsedTaskIntent:
             raw_text=trimmed,
         )
 
-    # 5. Parse Create Reminder intent
-    # A. Check relative time first (e.g. "in 2 hours", "in 15 mins")
-    rel_result = parse_relative_time(trimmed, now)
-    if rel_result:
-        target_dt, time_substr = rel_result
-        clean_title = clean_task_title(trimmed, [time_substr])
+    # 5. Parse Create Reminder intent via deterministic parser
+    det_res = parse_deterministic_datetime(trimmed, now, tz)
+    if det_res:
+        target_dt, matched_subs = det_res
+        clean_title = clean_task_title(trimmed, matched_subs)
         return ParsedTaskIntent(
             intent="create",
             task_title=clean_title,
             target_datetime=target_dt,
             raw_text=trimmed,
         )
-
-    # B. Check complex time expressions
-    # Specific patterns:
-    # Pattern 1: "at 8 tonight" or "8 tonight" or "tonight at 8"
-    tonight_match = re.search(
-        r"\b(?:at\s+)?(\d{1,2}(?::\d{2})?)\s*(?:tonight|in the evening)\b|\b(?:tonight|this evening)\s+(?:at\s+)?(\d{1,2}(?::\d{2})?)\b",
-        trimmed,
-        re.IGNORECASE,
-    )
-    if tonight_match:
-        matched_str = tonight_match.group(0)
-        dt = parse_date_time_string(matched_str, tz, now)
-        if dt:
-            clean_title = clean_task_title(trimmed, [matched_str])
-            return ParsedTaskIntent(
-                intent="create",
-                task_title=clean_title,
-                target_datetime=dt,
-                raw_text=trimmed,
-            )
-
-    # Pattern 2: "tomorrow at 5 PM", "today at 3 PM", "next Monday at 10 AM"
-    day_time_match = re.search(
-        r"\b(today|tonight|tomorrow|next\s+\w+|on\s+\w+|\d{1,2}(?:st|nd|rd|th)?\s+\w+)\s+(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b|\b(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm))\s+(today|tomorrow|tonight|on\s+\w+)\b",
-        trimmed,
-        re.IGNORECASE,
-    )
-    if day_time_match:
-        matched_str = day_time_match.group(0)
-        dt = parse_date_time_string(matched_str, tz, now)
-        if dt:
-            clean_title = clean_task_title(trimmed, [matched_str])
-            return ParsedTaskIntent(
-                intent="create",
-                task_title=clean_title,
-                target_datetime=dt,
-                raw_text=trimmed,
-            )
-
-    # Pattern 3: general "at 5 PM" or "5:30 PM"
-    time_only_match = re.search(
-        r"\b(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm))\b",
-        trimmed,
-        re.IGNORECASE,
-    )
-    if time_only_match:
-        matched_str = time_only_match.group(0)
-        dt = parse_date_time_string(matched_str, tz, now)
-        if dt:
-            clean_title = clean_task_title(trimmed, [matched_str])
-            return ParsedTaskIntent(
-                intent="create",
-                task_title=clean_title,
-                target_datetime=dt,
-                raw_text=trimmed,
-            )
-
-    # C. Fallback: try search_dates
-    try:
-        search_res = search_dates(
-            trimmed,
-            settings={
-                "TIMEZONE": settings.TIMEZONE,
-                "TO_TIMEZONE": settings.TIMEZONE,
-                "RETURN_AS_TIMEZONE_AWARE": True,
-                "PREFER_DATES_FROM": "future",
-                "RELATIVE_BASE": now,
-            },
-        )
-        if search_res:
-            matched_str, parsed_dt = search_res[0]
-            if parsed_dt < now and (now - parsed_dt).total_seconds() > 60:
-                if "today" not in matched_str.lower() and "yesterday" not in matched_str.lower():
-                    parsed_dt = parsed_dt + timedelta(days=1)
-            clean_title = clean_task_title(trimmed, [matched_str])
-            return ParsedTaskIntent(
-                intent="create",
-                task_title=clean_title,
-                target_datetime=parsed_dt,
-                raw_text=trimmed,
-            )
-    except Exception as e:
-        logger.debug(f"search_dates fallback encountered error: {e}")
 
     # Fallback for unrecognized intent
     return ParsedTaskIntent(
@@ -346,7 +467,7 @@ def _parse_single_task(trimmed: str) -> ParsedTaskIntent:
 
 
 def parse_natural_language_intent(text: str) -> ParsedTaskIntent:
-    """Main deterministic entry point: supports both batch multi-line messages and single commands."""
+    """Main deterministic entry point: supports batch multi-line messages and single commands."""
     trimmed = text.strip()
     if not trimmed:
         return ParsedTaskIntent(
@@ -361,6 +482,22 @@ def parse_natural_language_intent(text: str) -> ParsedTaskIntent:
         return batch_res
 
     return _parse_single_task(trimmed)
+
+
+def _parse_iso_to_target_tz(dt_val: Any, tz: ZoneInfo) -> Optional[datetime]:
+    """Safely converts an ISO datetime string into a timezone-aware datetime in the target timezone."""
+    if not dt_val or not isinstance(dt_val, str):
+        return None
+    try:
+        clean_val = dt_val.strip()
+        if clean_val.endswith("Z"):
+            clean_val = clean_val[:-1] + "+00:00"
+        dt = datetime.fromisoformat(clean_val)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=tz)
+        return dt.astimezone(tz)
+    except Exception:
+        return None
 
 
 def parse_with_gemini_sync(
@@ -381,6 +518,8 @@ def parse_with_gemini_sync(
 
         client = genai.Client(api_key=api_key)
         current_str = now.strftime("%Y-%m-%d %H:%M:%S")
+        tz = settings.get_tz()
+
         prompt = (
             f"You are a helpful, precise reminder extractor assistant.\n"
             f"Current datetime: {current_str} ({tz_name})\n"
@@ -391,13 +530,13 @@ def parse_with_gemini_sync(
             f'  "intent": "create" | "batch_create" | "list" | "cancel" | "reschedule" | "help" | "unknown",\n'
             f'  "tasks": [\n'
             f'    {{\n'
-            f'      "title": "Clean task title (capitalized, remove time words)",\n'
-            f'      "target_iso": "YYYY-MM-DDTHH:MM:SS" (in {tz_name})\n'
+            f'      "task_title": "Clean task title (capitalized, remove time words)",\n'
+            f'      "target_datetime": "YYYY-MM-DDTHH:MM:SS+05:30" (explicit ISO-8601 with offset in {tz_name})\n'
             f'    }}\n'
             f'  ],\n'
             f'  "cancel_task_id": null,\n'
             f'  "cancel_task_title": null,\n'
-            f'  "reschedule_new_time_iso": null\n'
+            f'  "reschedule_new_time": null\n'
             f"}}\n\n"
             f"Rules:\n"
             f"- If the message has multiple tasks (e.g., 'remind me at 4 PM to call Rahul and at 6 PM to buy milk'), set intent to 'batch_create' and put all items into 'tasks'.\n"
@@ -419,17 +558,14 @@ def parse_with_gemini_sync(
         data = json.loads(raw_json)
         intent = data.get("intent", "unknown")
         tasks_data = data.get("tasks", [])
-        tz = settings.get_tz()
 
         if intent == "create" or (intent == "batch_create" and len(tasks_data) == 1):
             if tasks_data:
                 t = tasks_data[0]
-                title = t.get("title", "Untitled Reminder")
-                iso_str = t.get("target_iso")
-                if iso_str:
-                    target_dt = datetime.fromisoformat(iso_str)
-                    if target_dt.tzinfo is None:
-                        target_dt = target_dt.replace(tzinfo=tz)
+                title = t.get("task_title") or t.get("title") or "Untitled Reminder"
+                iso_str = t.get("target_datetime") or t.get("target_iso")
+                target_dt = _parse_iso_to_target_tz(iso_str, tz)
+                if target_dt:
                     return ParsedTaskIntent(
                         intent="create",
                         task_title=title,
@@ -439,12 +575,10 @@ def parse_with_gemini_sync(
         elif intent == "batch_create" and len(tasks_data) >= 2:
             batch_list = []
             for t in tasks_data:
-                title = t.get("title", "Untitled Reminder")
-                iso_str = t.get("target_iso")
-                if iso_str:
-                    target_dt = datetime.fromisoformat(iso_str)
-                    if target_dt.tzinfo is None:
-                        target_dt = target_dt.replace(tzinfo=tz)
+                title = t.get("task_title") or t.get("title") or "Untitled Reminder"
+                iso_str = t.get("target_datetime") or t.get("target_iso")
+                target_dt = _parse_iso_to_target_tz(iso_str, tz)
+                if target_dt:
                     batch_list.append(
                         ParsedTaskIntent(
                             intent="create",
@@ -469,12 +603,8 @@ def parse_with_gemini_sync(
                 raw_text=text,
             )
         elif intent == "reschedule":
-            resched_iso = data.get("reschedule_new_time_iso")
-            resched_dt = None
-            if resched_iso:
-                resched_dt = datetime.fromisoformat(resched_iso)
-                if resched_dt.tzinfo is None:
-                    resched_dt = resched_dt.replace(tzinfo=tz)
+            resched_val = data.get("reschedule_new_time") or data.get("reschedule_new_time_iso")
+            resched_dt = _parse_iso_to_target_tz(resched_val, tz)
             return ParsedTaskIntent(
                 intent="reschedule",
                 reschedule_new_time=resched_dt,
@@ -515,8 +645,8 @@ async def parse_with_gemini(text: str) -> Optional[ParsedTaskIntent]:
 async def parse_natural_language_intent_async(text: str) -> ParsedTaskIntent:
     """Multi-tier hybrid parser:
 
-    Tier 1: Fast deterministic regex / dateparser (instant, 0 latency, 0 cost).
-    Tier 2: Google Gemini Flash fallback for freeform phrasing and single-line multi-tasks.
+    Tier 1: Fast deterministic parser (instant, 0 latency, 0 cost, 100% predictable).
+    Tier 2: Google Gemini Flash fallback for genuinely ambiguous phrasing or single-line multi-tasks.
     """
     trimmed = text.strip()
     if not trimmed:
@@ -526,24 +656,37 @@ async def parse_natural_language_intent_async(text: str) -> ParsedTaskIntent:
             error_message="Please provide a message or reminder request.",
         )
 
-    # Check if single line has multiple tasks (e.g. 'and' with multiple times)
-    if settings.GEMINI_API_KEY and "\n" not in trimmed:
-        time_matches = re.findall(r"\b(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\b", trimmed, re.IGNORECASE)
-        if len(time_matches) >= 2 and re.search(r"\b(and|then|also)\b", trimmed, re.IGNORECASE):
-            gemini_res = await parse_with_gemini(trimmed)
-            if gemini_res and gemini_res.intent != "unknown":
-                return gemini_res
-
-    # Tier 1: Deterministic parser
+    # 1. Tier 1: Deterministic parser runs FIRST
     det_result = parse_natural_language_intent(trimmed)
+
+    # If deterministic parser found a clear, single-task reminder:
     if det_result.intent != "unknown":
+        # Check if the extracted task_title still contains a secondary reminder time (multi-task in a single line)
+        # e.g., "Remind me at 4 PM to call Rahul and at 6 PM to buy milk"
+        if (
+            settings.GEMINI_API_KEY
+            and det_result.intent == "create"
+            and det_result.task_title
+            and "\n" not in trimmed
+        ):
+            has_secondary_and = bool(
+                re.search(r"\b(and|then|also)\b", det_result.task_title, re.IGNORECASE)
+            )
+            has_secondary_time = bool(
+                re.search(r"\b(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b", det_result.task_title, re.IGNORECASE)
+            )
+            if has_secondary_and and has_secondary_time:
+                gemini_res = await parse_with_gemini(trimmed)
+                if gemini_res and gemini_res.intent == "batch_create":
+                    return gemini_res
+
+        # Return deterministic result (never overridden by Gemini for standard requests!)
         return det_result
 
-    # Tier 2: Gemini intelligent fallback if deterministic parsing failed
+    # 2. Tier 2: Gemini intelligent fallback ONLY when deterministic parser couldn't detect intent
     if settings.GEMINI_API_KEY:
         gemini_res = await parse_with_gemini(trimmed)
         if gemini_res and gemini_res.intent != "unknown":
             return gemini_res
 
     return det_result
-

@@ -27,7 +27,9 @@ Base = declarative_base()
 
 
 def normalize_to_utc(dt: Optional[datetime]) -> Optional[datetime]:
-    """Ensure datetime has an explicit UTC timezone, avoiding naive datetime errors."""
+    """Ensure datetime has an explicit UTC timezone, avoiding naive datetime errors.
+    Database columns in SQLite/PostgreSQL store UTC, so naive datetimes from DB are assigned UTC.
+    """
     if dt is None:
         return None
     if dt.tzinfo is None:
