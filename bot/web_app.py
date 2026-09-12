@@ -188,7 +188,6 @@ async def register_webhook_endpoint():
 
     current_bot = get_bot()
     try:
-        await current_bot.delete_my_commands()
         await current_bot.set_webhook(
             url=webhook_path,
             secret_token=settings.WEBHOOK_SECRET or None,
