@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional
 from aiogram import Bot, Dispatcher
-from aiogram.types import Update
+from aiogram.types import BotCommand, Update
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, status
 from sqlalchemy import text
 
@@ -69,6 +69,15 @@ async def lifespan(app: FastAPI):
                 drop_pending_updates=False,
             )
             logger.info("Telegram webhook registered successfully.")
+            await current_bot.set_my_commands(
+                [
+                    BotCommand(command="tasks", description="📋 View all pending reminders"),
+                    BotCommand(command="test", description="🧪 Quick 1-minute test reminder"),
+                    BotCommand(command="help", description="💡 Help & examples"),
+                    BotCommand(command="start", description="🔄 Show welcome & configuration"),
+                ]
+            )
+            logger.info("Telegram bot menu commands registered.")
         except Exception as e:
             logger.error(f"Failed to register Telegram webhook on startup: {e}", exc_info=True)
 
@@ -192,6 +201,14 @@ async def register_webhook_endpoint():
             url=webhook_path,
             secret_token=settings.WEBHOOK_SECRET or None,
             drop_pending_updates=False,
+        )
+        await current_bot.set_my_commands(
+            [
+                BotCommand(command="tasks", description="📋 View all pending reminders"),
+                BotCommand(command="test", description="🧪 Quick 1-minute test reminder"),
+                BotCommand(command="help", description="💡 Help & examples"),
+                BotCommand(command="start", description="🔄 Show welcome & configuration"),
+            ]
         )
         info = await current_bot.get_webhook_info()
         return {
