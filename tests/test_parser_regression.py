@@ -14,6 +14,11 @@ def base_time():
     return datetime(2026, 9, 4, 9, 15, 0, tzinfo=tz)
 
 
+@pytest.fixture(autouse=True)
+def mock_clock(base_time, monkeypatch):
+    monkeypatch.setattr("bot.parser._get_now", lambda tz=None: base_time)
+
+
 def test_today_at_variations(base_time):
     tz = base_time.tzinfo
     phrases = [
@@ -109,8 +114,7 @@ def test_relative_time_variations(base_time):
         full_parsed = parse_natural_language_intent(text)
         assert full_parsed.intent == "create"
         assert full_parsed.task_title == exp_title
-        diff = abs((full_parsed.target_datetime - (datetime.now(tz) + delta)).total_seconds())
-        assert diff < 2
+        assert full_parsed.target_datetime == dt
 
 
 def test_test_mode_isolation_cannot_leak_into_production(base_time):
@@ -122,7 +126,7 @@ def test_test_mode_isolation_cannot_leak_into_production(base_time):
         assert parsed.target_datetime.hour == 16
         assert parsed.target_datetime.minute == 0
         # Target datetime is NEVER 1 minute from now or corrupted by TEST_MODE
-        assert parsed.target_datetime.date() == datetime.now(settings.get_tz()).date()
+        assert parsed.target_datetime.date() == base_time.date()
     finally:
         settings.TEST_MODE = False
 
