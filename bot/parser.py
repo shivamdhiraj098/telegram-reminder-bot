@@ -362,12 +362,11 @@ def parse_batch_lines(text: str) -> Optional[ParsedTaskIntent]:
     return None
 
 
-def _parse_single_task(text: str, now: Optional[datetime] = None) -> ParsedTaskIntent:
+def _parse_single_task(text: str) -> ParsedTaskIntent:
     """Core deterministic parser for a single line message."""
     trimmed = text.strip()
     tz = settings.get_tz()
-    if now is None:
-        now = _get_now(tz)
+    now = _get_now(tz)
 
     # 1. Check for Help intent
     if re.match(r"^(/help|help|what can you do|how to use|commands)$", trimmed, re.IGNORECASE):
@@ -467,7 +466,7 @@ def _parse_single_task(text: str, now: Optional[datetime] = None) -> ParsedTaskI
     )
 
 
-def parse_natural_language_intent(text: str, now: Optional[datetime] = None) -> ParsedTaskIntent:
+def parse_natural_language_intent(text: str) -> ParsedTaskIntent:
     """Main deterministic entry point: supports batch multi-line messages and single commands."""
     trimmed = text.strip()
     if not trimmed:
@@ -482,7 +481,7 @@ def parse_natural_language_intent(text: str, now: Optional[datetime] = None) -> 
     if batch_res is not None:
         return batch_res
 
-    return _parse_single_task(trimmed, now=now)
+    return _parse_single_task(trimmed)
 
 
 def _parse_iso_to_target_tz(dt_val: Any, tz: ZoneInfo) -> Optional[datetime]:

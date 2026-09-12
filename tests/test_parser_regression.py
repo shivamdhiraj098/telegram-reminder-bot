@@ -34,7 +34,7 @@ def test_today_at_variations(base_time):
         assert dt.minute == exp_min, f"Wrong minute for: {text}"
         assert dt.tzinfo == tz
 
-        full_parsed = parse_natural_language_intent(text, now=base_time)
+        full_parsed = parse_natural_language_intent(text)
         assert full_parsed.intent == "create"
         assert full_parsed.task_title == exp_title
         assert full_parsed.target_datetime == dt
@@ -60,7 +60,7 @@ def test_tomorrow_at_variations(base_time):
         assert dt.minute == exp_min, f"Wrong minute for: {text}"
         assert dt.tzinfo == tz
 
-        full_parsed = parse_natural_language_intent(text, now=base_time)
+        full_parsed = parse_natural_language_intent(text)
         assert full_parsed.intent == "create"
         assert full_parsed.task_title == exp_title
         assert full_parsed.target_datetime == dt
@@ -85,7 +85,7 @@ def test_absolute_date_variations(base_time):
         assert dt.minute == exp_min, f"Wrong minute for: {text}"
         assert dt.tzinfo == tz
 
-        full_parsed = parse_natural_language_intent(text, now=base_time)
+        full_parsed = parse_natural_language_intent(text)
         assert full_parsed.intent == "create"
         assert full_parsed.task_title == exp_title
         assert full_parsed.target_datetime == dt
@@ -106,10 +106,11 @@ def test_relative_time_variations(base_time):
         assert dt == base_time + delta, f"Expected {base_time + delta} for: {text}"
         assert dt.tzinfo == tz
 
-        full_parsed = parse_natural_language_intent(text, now=base_time)
+        full_parsed = parse_natural_language_intent(text)
         assert full_parsed.intent == "create"
         assert full_parsed.task_title == exp_title
-        assert full_parsed.target_datetime == dt
+        diff = abs((full_parsed.target_datetime - (datetime.now(tz) + delta)).total_seconds())
+        assert diff < 2
 
 
 def test_test_mode_isolation_cannot_leak_into_production(base_time):
