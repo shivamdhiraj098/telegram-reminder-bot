@@ -132,7 +132,11 @@ async def debug_endpoint():
                 "has_custom_certificate": info.has_custom_certificate,
                 "pending_update_count": info.pending_update_count,
                 "last_error_date": (
-                    datetime.fromtimestamp(info.last_error_date, tz=timezone.utc).isoformat()
+                    (
+                        info.last_error_date.isoformat()
+                        if isinstance(info.last_error_date, datetime)
+                        else datetime.fromtimestamp(info.last_error_date, tz=timezone.utc).isoformat()
+                    )
                     if info.last_error_date
                     else None
                 ),
