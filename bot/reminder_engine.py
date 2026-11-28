@@ -43,7 +43,7 @@ def format_time_display(dt: datetime) -> str:
 
 
 def generate_reminder_text(task: Task, now_utc: datetime, was_delayed: bool = False) -> str:
-    """Generate friendly reminder message text based on the reminder stage and recovery status."""
+    """Generate friendly reminder message text based on the reminder stage, language, and recovery status."""
     tz = settings.get_tz()
     sched_utc = normalize_to_utc(task.scheduled_at)
     sched_local = sched_utc.astimezone(tz)
@@ -51,6 +51,39 @@ def generate_reminder_text(task: Task, now_utc: datetime, was_delayed: bool = Fa
 
     diff_seconds = (sched_local - now_local).total_seconds()
     time_str = format_time_display(task.scheduled_at)
+    is_hinglish = getattr(task, "language", "en") == "hinglish"
+
+    if is_hinglish:
+        delayed_note = "\n⚠️ _Note: Server resume hone ke karan reminder thoda late aaya._" if was_delayed else ""
+
+        if diff_seconds > 120:
+            minutes_left = max(1, round(diff_seconds / 60))
+            if task.reminder_count == 0 or minutes_left >= settings.effective_lead_time_minutes - 2:
+                return (
+                    f"🔔 *Aane Wala Task*\n"
+                    f"📌 *{task.title}*\n"
+                    f"⏰ *{time_str}* par scheduled hai{delayed_note}"
+                )
+            else:
+                return (
+                    f"🔔 *Reminder*\n"
+                    f"📌 *{task.title}*\n"
+                    f"⏰ *{minutes_left} minute baki hain*{delayed_note}"
+                )
+        elif -120 <= diff_seconds <= 120:
+            return (
+                f"🔔 *Task Ka Time Ho Gaya!*\n"
+                f"📌 *{task.title}*\n"
+                f"⏰ Ab yeh kaam karne ka samay ho gaya hai.{delayed_note}"
+            )
+        else:
+            minutes_overdue = max(1, round(abs(diff_seconds) / 60))
+            header = "🚨 *Task Abhi Bhi Baki Hai (Catch-up)*" if was_delayed else "🚨 *Task Abhi Bhi Baki Hai*"
+            return (
+                f"{header}\n"
+                f"📌 *{task.title}*\n"
+                f"⏰ *{minutes_overdue} min late* ({time_str} ka tha){delayed_note}"
+            )
 
     delayed_note = "\n⚠️ _Note: Reminder was delayed while server was resuming._" if was_delayed else ""
 

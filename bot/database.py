@@ -8,8 +8,10 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    inspect,
     or_,
     select,
+    text,
     update,
     func,
 )
@@ -57,6 +59,7 @@ class Task(Base):
     completed_at = Column(DateTime(timezone=True), nullable=True)
     last_reminder_sent_at = Column(DateTime(timezone=True), nullable=True)
     reminder_count = Column(Integer, nullable=False, default=0)
+    language = Column(String(16), nullable=False, default="en")
 
     def __repr__(self) -> str:
         return f"<Task id={self.id} title='{self.title[:20]}' scheduled_at={self.scheduled_at} status={self.status}>"
@@ -89,10 +92,22 @@ async_session_factory = async_sessionmaker(
 )
 
 
+def _ensure_language_column(sync_conn) -> None:
+    """Idempotently add the language column to existing tasks tables."""
+    inspector = inspect(sync_conn)
+    if "tasks" in inspector.get_table_names():
+        columns = {col["name"] for col in inspector.get_columns("tasks")}
+        if "language" not in columns:
+            sync_conn.execute(
+                text("ALTER TABLE tasks ADD COLUMN language VARCHAR(16) NOT NULL DEFAULT 'en'")
+            )
+
+
 async def init_db() -> None:
-    """Create all database tables if they do not exist."""
+    """Create all database tables if they do not exist and run lightweight column migrations."""
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_ensure_language_column)
     logger.info("Database initialized successfully.")
 
 
@@ -114,6 +129,7 @@ async def create_task(
     scheduled_at: datetime,
     reminder_start_at: datetime,
     repeat_interval_seconds: int = 300,
+    language: str = "en",
     session: Optional[AsyncSession] = None,
 ) -> Task:
     """Create and persist a new reminder task with normalized UTC datetimes."""
@@ -128,6 +144,7 @@ async def create_task(
             reminder_start_at=start_utc,
             repeat_interval_seconds=repeat_interval_seconds,
             status="pending",
+            language=language or "en",
         )
         s.add(task)
         await s.commit()
